@@ -1,6 +1,7 @@
-"""Review security headers in a saved HTTP response."""
+"""Review security headers in saved HTTP responses."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
+from html import escape
 import json
 from pathlib import Path
 import re
@@ -105,28 +106,88 @@ def review(headers, scheme):
     return findings
 
 
+def markdown_cell(value):
+    """Render a plain-text table cell, including user-supplied filenames."""
+    return re.sub(r"[\\`*_\[\]|~]", lambda match: "\\" + match[0],
+                  escape(" ".join(value.split())))
+
+
+def print_report(reports, output_format, changes):
+    if output_format == "json":
+        if len(reports) == 1:
+            data = reports[0]
+        else:
+            data = {"captures": reports}
+            if changes is not None:
+                data["comparison"] = changes
+        print(json.dumps(data, indent=2))
+        return
+
+    if output_format == "markdown":
+        counts = Counter(check["status"] for report in reports for check in report["checks"])
+        print("# HTTP Header Review\n")
+        print(f"Captures: {len(reports)} · Pass: {counts['pass']} · "
+              f"Review: {counts['review']} · Skipped: {counts['skipped']}")
+        for index, report in enumerate(reports, start=1):
+            name = markdown_cell(report.get("capture", "Capture"))
+            print(f"\n## {index}. {name}\n")
+            print(f"HTTP {report['http_status']} · Scheme: {report['scheme']}\n")
+            print("| Check | Status | Observation | Recommendation |")
+            print("| --- | --- | --- | --- |")
+            for check in report["checks"]:
+                values = [check["check"], check["status"].upper(),
+                          check["observation"], check["recommendation"] or "—"]
+                print("| " + " | ".join(map(markdown_cell, values)) + " |")
+    else:
+        for index, report in enumerate(reports):
+            if index:
+                print()
+            if "capture" in report:
+                print(f"Capture: {report['capture']!r}")
+            print(f"HTTP {report['http_status']} | Scheme: {report['scheme']}")
+            for finding in report["checks"]:
+                print(f"[{finding['status'].upper()}] {finding['check']}: {finding['observation']}")
+                if finding["recommendation"]:
+                    print(f"  {finding['recommendation']}")
+
+    if changes is not None:
+        print("\n## Before and after" if output_format == "markdown" else "\nBefore and after")
+        for change in changes:
+            print(f"- {change['check']}: {change['before'].upper()} → {change['after'].upper()}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture", type=Path, help="File containing a saved HTTP response header block")
-    parser.add_argument("--scheme", choices=("http", "https", "unknown"), default="unknown")
-    parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("captures", type=Path, nargs="+", metavar="capture",
+                        help="One or more files containing saved HTTP response headers")
+    parser.add_argument("--scheme", choices=("http", "https", "unknown"), default="unknown",
+                        help="Transport scheme shared by all captures")
+    parser.add_argument("--format", choices=("text", "json", "markdown"), default="text")
+    parser.add_argument("--compare", action="store_true",
+                        help="Compare two captures of the same endpoint, before then after")
     args = parser.parse_args(argv)
+    if args.compare and len(args.captures) != 2:
+        parser.error("--compare requires exactly two captures, before then after")
 
-    try:
-        status, headers = parse_response(args.capture.read_bytes().decode("latin-1"))
-    except (OSError, ValueError) as error:
-        print(f"Could not read capture: {error}", file=sys.stderr)
-        return 2
+    reports = []
+    for capture in args.captures:
+        try:
+            status, headers = parse_response(capture.read_bytes().decode("latin-1"))
+        except (OSError, ValueError) as error:
+            print(f"Could not read capture {capture.name!r}: {error}", file=sys.stderr)
+            return 2
+        report = {"http_status": status, "scheme": args.scheme, "checks": review(headers, args.scheme)}
+        if len(args.captures) > 1 or args.format == "markdown":
+            report["capture"] = capture.name
+        reports.append(report)
 
-    findings = review(headers, args.scheme)
-    if args.format == "json":
-        print(json.dumps({"http_status": status, "scheme": args.scheme, "checks": findings}, indent=2))
-    else:
-        print(f"HTTP {status} | Scheme: {args.scheme}")
-        for finding in findings:
-            print(f"[{finding['status'].upper()}] {finding['check']}: {finding['observation']}")
-            if finding["recommendation"]:
-                print(f"  {finding['recommendation']}")
+    changes = None
+    if args.compare:
+        before, after = (report["checks"] for report in reports)
+        after_statuses = {check["check"]: check["status"] for check in after}
+        changes = [{"check": check["check"], "before": check["status"],
+                    "after": after_statuses[check["check"]]} for check in before]
+    print_report(reports, args.format, changes)
     return 0
 
 
