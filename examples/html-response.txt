@@ -1,0 +1,5 @@
+HTTP/2 200
+Content-Type: text/html; charset=utf-8
+Strict-Transport-Security: max-age=31536000
+Content-Security-Policy-Report-Only: frame-ancestors 'none'
+
